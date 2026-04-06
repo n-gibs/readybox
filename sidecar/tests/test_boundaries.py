@@ -86,3 +86,42 @@ def test_snap_to_bar_one_exact_hit(beat_grid_128):
     """Timestamp exactly on bar-1 returns that index."""
     result = snap_to_bar_one(7.5, beat_grid_128)
     assert result == 16
+
+
+# --- Spectrogram image tests ---
+
+from boundaries import audio_to_spectrogram_image
+
+
+def test_spectrogram_image_shape(tmp_path):
+    """Spectrogram image is RGB with correct dimensions."""
+    import soundfile as sf
+
+    # Write a 10-second mono wav at 22050 Hz
+    sr = 22050
+    duration = 10.0
+    y = np.random.randn(int(sr * duration)).astype(np.float32) * 0.1
+    wav_path = tmp_path / "test.wav"
+    sf.write(str(wav_path), y, sr)
+
+    image, n_frames = audio_to_spectrogram_image(wav_path)
+    assert image.ndim == 3
+    assert image.shape[2] == 3  # RGB
+    assert image.shape[0] == 128  # n_mels default
+    assert image.shape[1] == n_frames
+    assert n_frames > 0
+
+
+def test_spectrogram_image_values_normalized(tmp_path):
+    """Spectrogram image pixel values are in [0, 255] uint8."""
+    import soundfile as sf
+
+    sr = 22050
+    y = np.random.randn(sr * 5).astype(np.float32) * 0.1
+    wav_path = tmp_path / "test.wav"
+    sf.write(str(wav_path), y, sr)
+
+    image, _ = audio_to_spectrogram_image(wav_path)
+    assert image.dtype == np.uint8
+    assert image.min() >= 0
+    assert image.max() <= 255

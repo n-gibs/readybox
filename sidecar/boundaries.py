@@ -3,7 +3,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import sys
+
 import numpy as np
+import librosa
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
+import torch
+from transformers import DetrForObjectDetection, DetrImageProcessor
+from PIL import Image
+import scipy.signal
 
 from beatgrid import BeatGrid, bar_one_indices
 
@@ -45,6 +54,170 @@ def snap_to_four_bar(
         for bi, conf in best.items()
     ]
     return sorted(candidates, key=lambda c: c.beat_index)
+
+
+_SR = 22050
+_N_FFT = 2048
+_N_MELS = 128
+
+
+def audio_to_spectrogram_image(audio_path: Path) -> tuple[np.ndarray, int]:
+    """Load audio and convert to RGB mel spectrogram image.
+
+    Returns (image, n_frames) where image is uint8 RGB shape (n_mels, n_frames, 3).
+    """
+    y, sr = librosa.load(str(audio_path), sr=_SR, mono=True)
+    S = librosa.feature.melspectrogram(y=y, sr=_SR, n_fft=_N_FFT, n_mels=_N_MELS)
+    S_db = librosa.power_to_db(S, ref=np.max)
+
+    # Normalize to [0, 1] for colormap
+    mapper = ScalarMappable(norm=Normalize(vmin=S_db.min(), vmax=S_db.max()), cmap="viridis")
+    rgba = mapper.to_rgba(S_db, bytes=True)  # shape (n_mels, n_frames, 4) uint8
+    rgb = rgba[:, :, :3]  # drop alpha
+
+    return rgb, S_db.shape[1]
+
+
+_MODEL_ID = "disco-eth/cue-detr"
+
+# Module-level cache — loaded once per session
+_model: DetrForObjectDetection | None = None
+_processor: DetrImageProcessor | None = None
+
+
+def _get_device() -> torch.device:
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _load_model() -> tuple[DetrForObjectDetection, DetrImageProcessor]:
+    global _model, _processor
+    if _model is None:
+        device = _get_device()
+        print(f"[boundaries] Loading CUE-DETR model on {device}...", file=sys.stderr)
+        _processor = DetrImageProcessor.from_pretrained(_MODEL_ID)
+        _model = DetrForObjectDetection.from_pretrained(_MODEL_ID)
+        _model.to(device)
+        _model.eval()
+        print("[boundaries] CUE-DETR model loaded.", file=sys.stderr)
+    return _model, _processor
+
+
+# CUE-DETR sliding window parameters (from reference implementation)
+_W_WIN = 355
+_OVERLAP = 0.75
+_PADDING = 266
+
+# Sensitivity name -> find_peaks height threshold
+_SENSITIVITY_HEIGHT: dict[str, float] = {
+    "low": 0.7,
+    "medium": 0.5,
+    "high": 0.3,
+}
+
+
+def _run_detr_inference(
+    spectrogram_image: np.ndarray,
+    n_frames: int,
+    sensitivity: str,
+    bpm: float,
+) -> list[tuple[float, float]]:
+    """Run DETR sliding window on spectrogram image.
+
+    Returns list of (timestamp_seconds, confidence) tuples.
+    """
+    model, processor = _load_model()
+    device = next(model.parameters()).device
+    height = _SENSITIVITY_HEIGHT[sensitivity]
+
+    h, w = spectrogram_image.shape[:2]
+    stride = int(_W_WIN * (1 - _OVERLAP))
+
+    # Pad spectrogram on left and right
+    padded = np.pad(
+        spectrogram_image,
+        ((_PADDING, _PADDING), (_PADDING, _PADDING), (0, 0)),
+        mode="edge",
+    )
+    padded_w = padded.shape[1]
+
+    # Collect per-pixel scores across all windows
+    scores = np.zeros(padded_w, dtype=np.float64)
+    counts = np.zeros(padded_w, dtype=np.float64)
+
+    for start in range(0, padded_w - _W_WIN + 1, stride):
+        window = padded[:, start:start + _W_WIN, :]
+        pil_img = Image.fromarray(window)
+
+        inputs = processor(images=pil_img, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model(**inputs)
+
+        target_sizes = torch.tensor([[window.shape[0], window.shape[1]]], device=device)
+        results = processor.post_process_object_detection(
+            outputs, target_sizes=target_sizes, threshold=0.1
+        )[0]
+
+        boxes = results["boxes"].cpu().numpy()   # (N, 4) x0,y0,x1,y1
+        confs = results["scores"].cpu().numpy()  # (N,)
+
+        for box, conf in zip(boxes, confs):
+            center_x = int((box[0] + box[2]) / 2)
+            global_x = start + center_x
+            if 0 <= global_x < padded_w:
+                scores[global_x] += conf
+                counts[global_x] += 1
+
+    # Average overlapping window scores and trim padding
+    nonzero = counts > 0
+    scores[nonzero] /= counts[nonzero]
+    scores = scores[_PADDING:_PADDING + w]
+
+    # Normalize to [0, 1]
+    max_score = scores.max()
+    if max_score > 0:
+        scores /= max_score
+
+    # Peak picking with BPM-aware minimum distance
+    # hop_length = n_fft // 4 = 512 (librosa default used in melspectrogram)
+    hop_length = _N_FFT // 4
+    # 1 bar at given BPM in spectrogram frames
+    bar_frames = (4 * 60.0 / max(bpm, 60.0)) * _SR / hop_length
+    min_distance = max(int(4 * bar_frames), 1)  # 4 bars minimum separation
+
+    peaks, properties = scipy.signal.find_peaks(
+        scores, height=height, distance=min_distance
+    )
+
+    # Convert pixel positions (= spectrogram frames) to timestamps
+    timestamps = librosa.frames_to_time(peaks, sr=_SR, hop_length=hop_length)
+    peak_scores = properties["peak_heights"]
+
+    return list(zip(timestamps.tolist(), peak_scores.tolist()))
+
+
+def get_phrase_boundaries(
+    audio_path: Path,
+    beat_grid: BeatGrid,
+    sensitivity: str = "medium",
+) -> list[BoundaryCandidate]:
+    """Find phrase boundaries using CUE-DETR, snapped to 4-bar boundaries.
+
+    Returns BoundaryCandidates sorted by beat_index ascending.
+    """
+    spectrogram, n_frames = audio_to_spectrogram_image(audio_path)
+
+    raw_boundaries = _run_detr_inference(
+        spectrogram, n_frames, sensitivity, beat_grid.bpm
+    )
+
+    timestamps = [ts for ts, _ in raw_boundaries]
+    confidences = [conf for _, conf in raw_boundaries]
+
+    return snap_to_four_bar(timestamps, confidences, beat_grid)
 
 
 def snap_to_bar_one(timestamp: float, beat_grid: BeatGrid) -> int:

@@ -1,0 +1,31 @@
+{
+  "name": "readybox",
+  "version": "1.0.0",
+  "description": "",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n vite,tauri -c cyan,yellow \"vite\" \"cargo tauri dev\"",
+    "vite": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@tauri-apps/api": "^2.10.1",
+    "@wavesurfer/react": "^1.0.12",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "wavesurfer.js": "^7.12.5"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.0.1",
+    "concurrently": "^9.2.1",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.3"
+  }
+}

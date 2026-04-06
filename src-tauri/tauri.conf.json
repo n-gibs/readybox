@@ -1,0 +1,44 @@
+{
+  "productName": "Readybox",
+  "version": "0.1.0",
+  "identifier": "com.readybox.app",
+  "build": {
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Readybox",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$HOME/Downloads/unprocessed_music/**",
+          "$HOME/Music/DJ_Music/**"
+        ]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "dmg",
+    "icon": [],
+    "resources": {
+      "../sidecar-bundle": "sidecar",
+      "../.venv": ".venv"
+    },
+    "macOS": {
+      "entitlements": null,
+      "signingIdentity": null
+    }
+  }
+}

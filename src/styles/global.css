@@ -1,0 +1,88 @@
+:root {
+  --bg: #000000;
+  --surface: #111111;
+  --primary: #2563EB;
+  --action: #F97316;
+  --danger: #EF4444;
+  --success: #22c55e;
+  --text: #F8FAFC;
+  --muted: #94A3B8;
+  --border: #222222;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+#root {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Poppins', sans-serif;
+  line-height: 1.5;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: none;
+}
+
+/* Keyboard focus ring — visible only when navigating by keyboard */
+:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Respect system reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Queue / song browser items */
+.queue-item {
+  transition: background 0.1s, color 0.1s;
+}
+.queue-item:hover {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: var(--text) !important;
+}
+
+/* Genre buttons */
+.genre-btn {
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.genre-btn:hover:not([disabled]) {
+  border-color: var(--action) !important;
+  color: var(--text) !important;
+  background: rgba(249, 115, 22, 0.08) !important;
+}
+
+/* Danger / delete button */
+.danger-btn {
+  transition: background 0.12s, color 0.12s;
+}
+.danger-btn:hover {
+  background: rgba(239, 68, 68, 0.12) !important;
+}
+
+/* Tab buttons in header */
+.tab-btn {
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.tab-btn:hover {
+  color: var(--text) !important;
+  border-color: var(--primary) !important;
+}
+
+/* Folder header in SongBrowser */
+.folder-header:hover {
+  color: var(--text) !important;
+}

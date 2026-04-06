@@ -9,7 +9,7 @@ import scipy.signal
 
 from audio import AudioData
 from beatgrid import BeatGrid, bar_one_indices
-from boundaries import BoundaryCandidate, snap_to_bar_one
+from boundaries import BoundaryCandidate, get_phrase_boundaries, snap_to_bar_one
 
 _HOP_LENGTH = 512
 
@@ -192,6 +192,77 @@ def fallback_candidates(
 
 
 import sys
+
+
+def detect_drops(
+    audio: AudioData,
+    beat_grid: BeatGrid,
+    sensitivity: str = "medium",
+) -> tuple[DropCandidate, DropCandidate | None, TrackFeatures]:
+    """Detect Drop1 and Drop2 in an EDM track.
+
+    Stage 1: CUE-DETR phrase boundaries (or fallback if < 2 candidates).
+    Stage 2: Beat-synchronous feature extraction.
+    Stage 3: Score and select drops.
+    """
+    # Stage 2: features (computed first — needed for both main and fallback paths)
+    features = extract_features(audio, beat_grid)
+
+    # Stage 1: phrase boundaries
+    candidates = get_phrase_boundaries(audio.path, beat_grid, sensitivity)
+
+    # Fallback if CUE-DETR returns too few candidates
+    if len(candidates) < 2:
+        print(
+            f"[drops] CUE-DETR returned {len(candidates)} candidates, "
+            "using fallback peak picking.",
+            file=sys.stderr,
+        )
+        fb = fallback_candidates(features, beat_grid)
+        # Merge: keep DETR candidates + add fallback (dedup by beat_index)
+        seen = {c.beat_index for c in candidates}
+        for c in fb:
+            if c.beat_index not in seen:
+                candidates.append(c)
+                seen.add(c.beat_index)
+
+    # Stage 3: score and select
+    scored = score_candidates(candidates, features)
+    drop1, drop2 = select_drops(scored, beat_grid, audio.duration)
+
+    return drop1, drop2, features
+
+
+def detect_breakdown(
+    audio: AudioData,
+    beat_grid: BeatGrid,
+    features: TrackFeatures,
+    drop1: DropCandidate,
+    drop2: DropCandidate | None,
+) -> DropCandidate:
+    """Detect the breakdown position between Drop1 and Drop2.
+
+    Uses all bar-1 beats in the search window as candidates,
+    scored by breakdown_score (negative rms_novelty = energy drop).
+    Re-snaps to bar-1 (not 4-bar) since breakdowns can start mid-phrase.
+    """
+    # Generate candidates from all bar-1 beats between drops
+    bar_ones = bar_one_indices(beat_grid)
+    min_beat = drop1.beat_index + 16  # 4 bars after drop1
+    max_beat = drop2.beat_index if drop2 else int(len(beat_grid.beat_times) * 0.90)
+
+    breakdown_candidates = [
+        BoundaryCandidate(
+            beat_index=int(bi),
+            time=float(beat_grid.beat_times[bi]),
+            detr_confidence=0.0,
+        )
+        for bi in bar_ones
+        if min_beat <= bi < max_beat and bi < len(features.rms_novelty)
+    ]
+
+    scored = score_candidates(breakdown_candidates, features)
+    return select_breakdown(scored, drop1, drop2, beat_grid)
 
 
 def _normalize_01(arr: np.ndarray) -> np.ndarray:

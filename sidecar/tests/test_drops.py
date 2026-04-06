@@ -1,8 +1,12 @@
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 from drops import (
     TrackFeatures,
     DropCandidate,
+    detect_drops,
+    detect_breakdown,
     extract_features,
     score_candidates,
     select_drops,
@@ -204,3 +208,110 @@ def test_fallback_candidates_generates_peaks(synthetic_audio, beat_grid):
     for c in candidates:
         assert beat_grid.beat_numbers[c.beat_index] == 1  # all on bar-1 beats
         assert c.detr_confidence == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Integration tests for detect_drops / detect_breakdown public API
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_features(n=384):
+    """Create TrackFeatures with clear drop signals at beats 128 and 320."""
+    features = TrackFeatures(
+        beat_rms=np.zeros(n),
+        beat_mfcc=np.zeros((n, 13)),
+        beat_kick=np.zeros(n),
+        rms_novelty=np.full(n, 0.1),
+        mfcc_novelty=np.full(n, 0.5),
+        kick_novelty=np.full(n, 0.1),
+    )
+    # Strong drop signal at beat 128
+    features.rms_novelty[128] = 0.95
+    features.mfcc_novelty[128] = 0.05
+    features.kick_novelty[128] = 0.9
+    # Second drop signal at beat 320 (well past 128 + 128 = 256 gap)
+    features.rms_novelty[320] = 0.85
+    features.mfcc_novelty[320] = 0.1
+    features.kick_novelty[320] = 0.8
+    # Breakdown signal at beat 192 (energy dip between drops)
+    features.rms_novelty[192] = 0.02
+    features.mfcc_novelty[192] = 0.8
+    features.kick_novelty[192] = 0.02
+    return features
+
+
+def _mock_get_phrase_boundaries(audio_path, beat_grid, sensitivity="medium"):
+    """Return boundary candidates at known drop positions for testing."""
+    return [
+        BoundaryCandidate(beat_index=64, time=30.0, detr_confidence=0.7),
+        BoundaryCandidate(beat_index=128, time=60.0, detr_confidence=0.9),
+        BoundaryCandidate(beat_index=192, time=90.0, detr_confidence=0.6),
+        BoundaryCandidate(beat_index=256, time=120.0, detr_confidence=0.85),
+        BoundaryCandidate(beat_index=320, time=150.0, detr_confidence=0.5),
+    ]
+
+
+def _mock_extract_features(audio, beat_grid):
+    """Return mock features with clear drop/breakdown signals."""
+    return _make_mock_features(len(beat_grid.beat_times))
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_detect_drops_returns_drop1(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """detect_drops finds Drop1."""
+    drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
+    assert drop1 is not None
+    assert isinstance(drop1, DropCandidate)
+    assert drop1.beat_index >= 64  # after bar 16
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_detect_drops_drop1_on_bar_one(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """Drop1 lands on a bar-1 beat (4-bar boundary)."""
+    drop1, _, _ = detect_drops(synthetic_audio, beat_grid)
+    assert beat_grid.beat_numbers[drop1.beat_index] == 1
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_detect_drops_drop2_after_drop1(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """Drop2 is after Drop1 with at least 32-bar gap."""
+    drop1, drop2, _ = detect_drops(synthetic_audio, beat_grid)
+    if drop2 is not None:
+        assert drop2.beat_index > drop1.beat_index + 128
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_detect_breakdown_between_drops(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """Breakdown is between Drop1 and Drop2."""
+    drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
+    breakdown = detect_breakdown(synthetic_audio, beat_grid, features, drop1, drop2)
+    assert breakdown is not None
+    assert drop1.beat_index < breakdown.beat_index
+    if drop2:
+        assert breakdown.beat_index < drop2.beat_index
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_breakdown_on_bar_one(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """Breakdown lands on a bar-1 beat."""
+    drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
+    breakdown = detect_breakdown(synthetic_audio, beat_grid, features, drop1, drop2)
+    assert beat_grid.beat_numbers[breakdown.beat_index] == 1
+
+
+def _mock_get_phrase_boundaries_empty(audio_path, beat_grid, sensitivity="medium"):
+    """Return fewer than 2 candidates to trigger fallback."""
+    return [BoundaryCandidate(beat_index=128, time=60.0, detr_confidence=0.5)]
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries_empty)
+def test_detect_drops_fallback_path(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """Fallback path triggers when CUE-DETR returns < 2 candidates."""
+    drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
+    assert drop1 is not None  # fallback should still find drops

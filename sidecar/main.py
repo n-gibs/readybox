@@ -178,14 +178,14 @@ def _autocue_analyze(path: str, sensitivity: str) -> dict:
 
     print(f"[autocue_debug] duration={audio.duration:.1f}s  bpm={beat_grid.bpm:.2f}  beats={len(beat_grid.beat_times)}  beat_times[0:3]={beat_grid.beat_times[:3].tolist()}", file=sys.stderr)
 
-    drop1, drop2, novelty = detect_drops(audio, beat_grid, sensitivity=sensitivity)
+    drop1, drop2, features = detect_drops(audio, beat_grid, sensitivity=sensitivity)
     print(f"[autocue_debug] drop1: time={drop1.time:.2f}s  beat_idx={drop1.beat_index}  conf={drop1.confidence:.2f}", file=sys.stderr)
     if drop2:
         print(f"[autocue_debug] drop2: time={drop2.time:.2f}s  beat_idx={drop2.beat_index}  conf={drop2.confidence:.2f}", file=sys.stderr)
     else:
         print("[autocue_debug] drop2: not detected", file=sys.stderr)
 
-    breakdown = detect_breakdown(audio, beat_grid, novelty, drop1, drop2)
+    breakdown = detect_breakdown(audio, beat_grid, features, drop1, drop2)
     print(f"[autocue_debug] breakdown: time={breakdown.time:.2f}s  beat_idx={breakdown.beat_index}", file=sys.stderr)
 
     cue_points = calculate_cue_points(drop1, drop2, breakdown, beat_grid)

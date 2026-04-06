@@ -4,6 +4,9 @@ from drops import (
     TrackFeatures,
     DropCandidate,
     extract_features,
+    score_candidates,
+    select_drops,
+    fallback_candidates,
 )
 from boundaries import BoundaryCandidate
 from conftest import AUTOCUE_SR, AUTOCUE_DURATION, AUTOCUE_BPM
@@ -46,3 +49,105 @@ def test_rms_novelty_positive_at_drops(synthetic_audio, beat_grid):
     assert features.rms_novelty[128] > 0.1, (
         f"rms_novelty at drop1 = {features.rms_novelty[128]}"
     )
+
+
+def test_drop_score_formula():
+    """drop_score = rms * (1 - mfcc) * kick with known values."""
+    n = 384
+    features = TrackFeatures(
+        beat_rms=np.zeros(n),
+        beat_mfcc=np.zeros((n, 13)),
+        beat_kick=np.zeros(n),
+        rms_novelty=np.zeros(n),
+        mfcc_novelty=np.zeros(n),
+        kick_novelty=np.zeros(n),
+    )
+    # Set up a clear drop signal at beat 128
+    features.rms_novelty[128] = 0.9
+    features.mfcc_novelty[128] = 0.1  # low = percussion-driven
+    features.kick_novelty[128] = 0.8
+
+    candidates = [BoundaryCandidate(beat_index=128, time=60.0, detr_confidence=0.9)]
+    scored = score_candidates(candidates, features)
+
+    expected = 0.9 * (1 - 0.1) * 0.8  # = 0.648
+    assert abs(scored[0].drop_score - expected) < 1e-6
+
+
+def test_drop_score_penalizes_melodic_transition():
+    """High MFCC novelty kills drop_score (melodic transition, not drop)."""
+    n = 384
+    features = TrackFeatures(
+        beat_rms=np.zeros(n),
+        beat_mfcc=np.zeros((n, 13)),
+        beat_kick=np.zeros(n),
+        rms_novelty=np.zeros(n),
+        mfcc_novelty=np.zeros(n),
+        kick_novelty=np.zeros(n),
+    )
+    features.rms_novelty[128] = 0.9
+    features.mfcc_novelty[128] = 0.9  # high = melodic transition
+    features.kick_novelty[128] = 0.8
+
+    candidates = [BoundaryCandidate(beat_index=128, time=60.0, detr_confidence=0.9)]
+    scored = score_candidates(candidates, features)
+
+    expected = 0.9 * (1 - 0.9) * 0.8  # = 0.072
+    assert scored[0].drop_score < 0.1  # much lower than percussion-driven
+
+
+def test_select_drops_picks_highest_score(beat_grid):
+    """Drop1 is the highest drop_score in the search window."""
+    from drops import ScoredCandidate
+    scored = [
+        ScoredCandidate(beat_index=64, time=30.0, detr_confidence=0.8,
+                        drop_score=0.3, breakdown_score=0.0),
+        ScoredCandidate(beat_index=128, time=60.0, detr_confidence=0.9,
+                        drop_score=0.7, breakdown_score=0.0),
+        ScoredCandidate(beat_index=192, time=90.0, detr_confidence=0.7,
+                        drop_score=0.2, breakdown_score=-0.5),
+        ScoredCandidate(beat_index=256, time=120.0, detr_confidence=0.85,
+                        drop_score=0.6, breakdown_score=0.0),
+    ]
+    drop1, drop2 = select_drops(scored, beat_grid, duration=180.0)
+    assert drop1.beat_index == 128
+    assert drop2 is not None
+    assert drop2.beat_index == 256
+
+
+def test_select_drops_respects_32bar_gap(beat_grid):
+    """Drop2 must be at least 32 bars (128 beats) after Drop1."""
+    from drops import ScoredCandidate
+    scored = [
+        ScoredCandidate(beat_index=128, time=60.0, detr_confidence=0.9,
+                        drop_score=0.7, breakdown_score=0.0),
+        ScoredCandidate(beat_index=144, time=67.5, detr_confidence=0.8,
+                        drop_score=0.6, breakdown_score=0.0),  # too close
+        ScoredCandidate(beat_index=256, time=120.0, detr_confidence=0.85,
+                        drop_score=0.5, breakdown_score=0.0),
+    ]
+    drop1, drop2 = select_drops(scored, beat_grid, duration=180.0)
+    assert drop1.beat_index == 128
+    assert drop2.beat_index == 256  # skips 144 (too close)
+
+
+def test_select_drops_no_drop2(beat_grid):
+    """Returns None for drop2 when no valid candidate exists."""
+    from drops import ScoredCandidate
+    scored = [
+        ScoredCandidate(beat_index=128, time=60.0, detr_confidence=0.9,
+                        drop_score=0.7, breakdown_score=0.0),
+    ]
+    drop1, drop2 = select_drops(scored, beat_grid, duration=180.0)
+    assert drop1.beat_index == 128
+    assert drop2 is None
+
+
+def test_fallback_candidates_generates_peaks(synthetic_audio, beat_grid):
+    """Fallback generates BoundaryCandidates from rms_novelty peaks."""
+    features = extract_features(synthetic_audio, beat_grid)
+    candidates = fallback_candidates(features, beat_grid)
+    assert len(candidates) >= 2  # should find at least the two drops
+    for c in candidates:
+        assert beat_grid.beat_numbers[c.beat_index] == 1  # all on bar-1 beats
+        assert c.detr_confidence == 0.0

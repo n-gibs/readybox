@@ -35,6 +35,123 @@ class NoDropDetectedError(Exception):
     """Raised when no drop is found above the confidence threshold."""
 
 
+@dataclass
+class ScoredCandidate:
+    beat_index: int
+    time: float
+    detr_confidence: float
+    drop_score: float
+    breakdown_score: float
+
+
+def score_candidates(
+    candidates: list[BoundaryCandidate],
+    features: TrackFeatures,
+) -> list[ScoredCandidate]:
+    """Score each boundary candidate for drop and breakdown likelihood."""
+    scored = []
+    for c in candidates:
+        i = c.beat_index
+        if i >= len(features.rms_novelty):
+            continue
+
+        drop_score = (
+            features.rms_novelty[i]
+            * (1.0 - features.mfcc_novelty[i])
+            * features.kick_novelty[i]
+        )
+        breakdown_score = -features.rms_novelty[i]
+
+        scored.append(ScoredCandidate(
+            beat_index=c.beat_index,
+            time=c.time,
+            detr_confidence=c.detr_confidence,
+            drop_score=float(drop_score),
+            breakdown_score=float(breakdown_score),
+        ))
+    return scored
+
+
+def select_drops(
+    scored: list[ScoredCandidate],
+    beat_grid: BeatGrid,
+    duration: float,
+) -> tuple[DropCandidate, DropCandidate | None]:
+    """Select Drop1 and Drop2 from scored candidates.
+
+    Drop1: highest drop_score in [bar 16, 65% of track].
+    Drop2: highest drop_score in [Drop1 + 32 bars, 90% of track].
+    """
+    total_beats = len(beat_grid.beat_times)
+    min_beat = 64  # bar 16 = 64 beats
+    max_beat_d1 = int(total_beats * 0.65)
+    max_beat_d2 = int(total_beats * 0.90)
+    min_gap_beats = 128  # 32 bars = 128 beats
+
+    # Drop 1: highest drop_score in window, must be > 0
+    d1_candidates = [
+        s for s in scored
+        if min_beat <= s.beat_index <= max_beat_d1 and s.drop_score > 0
+    ]
+    if not d1_candidates:
+        raise NoDropDetectedError(
+            "No drop candidate with positive drop_score in search window."
+        )
+    d1 = max(d1_candidates, key=lambda s: s.drop_score)
+
+    # Drop 2: highest drop_score after Drop1 + 32 bars
+    d2_candidates = [
+        s for s in scored
+        if s.beat_index >= d1.beat_index + min_gap_beats
+        and s.beat_index <= max_beat_d2
+        and s.drop_score > 0
+    ]
+    d2_scored = max(d2_candidates, key=lambda s: s.drop_score) if d2_candidates else None
+
+    drop1 = DropCandidate(
+        time=d1.time, beat_index=d1.beat_index, confidence=d1.drop_score
+    )
+    drop2 = (
+        DropCandidate(
+            time=d2_scored.time,
+            beat_index=d2_scored.beat_index,
+            confidence=d2_scored.drop_score,
+        )
+        if d2_scored
+        else None
+    )
+    return drop1, drop2
+
+
+def fallback_candidates(
+    features: TrackFeatures,
+    beat_grid: BeatGrid,
+) -> list[BoundaryCandidate]:
+    """Generate boundary candidates from rms_novelty peaks at bar-1 beats.
+
+    Used when CUE-DETR returns fewer than 2 candidates. No global height
+    threshold — all local maxima are returned and Stage 3 scoring handles
+    ranking (avoids second-half suppression per Argüello 2024).
+    """
+    bar_ones = bar_one_indices(beat_grid)
+    valid = bar_ones[bar_ones < len(features.rms_novelty)]
+
+    if len(valid) == 0:
+        return []
+
+    values = features.rms_novelty[valid]
+    peaks, _ = scipy.signal.find_peaks(values, distance=8)
+
+    return [
+        BoundaryCandidate(
+            beat_index=int(valid[p]),
+            time=float(beat_grid.beat_times[valid[p]]),
+            detr_confidence=0.0,
+        )
+        for p in peaks
+    ]
+
+
 import sys
 
 

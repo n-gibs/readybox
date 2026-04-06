@@ -229,10 +229,14 @@ def _make_mock_features(n=384):
     features.rms_novelty[128] = 0.95
     features.mfcc_novelty[128] = 0.05
     features.kick_novelty[128] = 0.9
-    # Second drop signal at beat 320 (well past 128 + 128 = 256 gap)
-    features.rms_novelty[320] = 0.85
-    features.mfcc_novelty[320] = 0.1
-    features.kick_novelty[320] = 0.8
+    # Second drop signal at beat 256 (120s, the expected Drop2 position)
+    features.rms_novelty[256] = 0.85
+    features.mfcc_novelty[256] = 0.1
+    features.kick_novelty[256] = 0.8
+    # Weaker signal at beat 320 (should not be chosen over 256)
+    features.rms_novelty[320] = 0.5
+    features.mfcc_novelty[320] = 0.15
+    features.kick_novelty[320] = 0.5
     # Breakdown signal at beat 192 (energy dip between drops)
     features.rms_novelty[192] = 0.02
     features.mfcc_novelty[192] = 0.8
@@ -280,7 +284,7 @@ def test_detect_drops_drop2_after_drop1(mock_boundaries, mock_features, syntheti
     """Drop2 is after Drop1 with at least 32-bar gap."""
     drop1, drop2, _ = detect_drops(synthetic_audio, beat_grid)
     if drop2 is not None:
-        assert drop2.beat_index > drop1.beat_index + 128
+        assert drop2.beat_index >= drop1.beat_index + 128
 
 
 @patch("drops.extract_features", side_effect=_mock_extract_features)
@@ -315,3 +319,48 @@ def test_detect_drops_fallback_path(mock_boundaries, mock_features, synthetic_au
     """Fallback path triggers when CUE-DETR returns < 2 candidates."""
     drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
     assert drop1 is not None  # fallback should still find drops
+
+
+# ---------------------------------------------------------------------------
+# End-to-end validation tests
+# ---------------------------------------------------------------------------
+
+from conftest import AUTOCUE_DROP1_TIME, AUTOCUE_DROP2_TIME
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_e2e_drop1_near_expected(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """End-to-end: Drop1 is within 4 bars of expected position (60s)."""
+    drop1, _, _ = detect_drops(synthetic_audio, beat_grid)
+    # 4 bars at 128 BPM = 7.5s
+    assert abs(drop1.time - AUTOCUE_DROP1_TIME) < 7.5, (
+        f"Drop1 at {drop1.time:.1f}s, expected near {AUTOCUE_DROP1_TIME}s"
+    )
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_e2e_drop2_near_expected(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """End-to-end: Drop2 is within 4 bars of expected position (120s)."""
+    _, drop2, _ = detect_drops(synthetic_audio, beat_grid)
+    assert drop2 is not None
+    assert abs(drop2.time - AUTOCUE_DROP2_TIME) < 7.5, (
+        f"Drop2 at {drop2.time:.1f}s, expected near {AUTOCUE_DROP2_TIME}s"
+    )
+
+
+@patch("drops.extract_features", side_effect=_mock_extract_features)
+@patch("drops.get_phrase_boundaries", side_effect=_mock_get_phrase_boundaries)
+def test_e2e_cue_point_compatibility(mock_boundaries, mock_features, synthetic_audio, beat_grid):
+    """End-to-end: outputs are compatible with calculate_cue_points."""
+    from cues import calculate_cue_points
+
+    drop1, drop2, features = detect_drops(synthetic_audio, beat_grid)
+    breakdown = detect_breakdown(synthetic_audio, beat_grid, features, drop1, drop2)
+    cues = calculate_cue_points(drop1, drop2, breakdown, beat_grid)
+
+    assert len(cues) >= 5  # at least start, 32, d1-64, d1-32, breakdown
+    for cue in cues:
+        assert 0 <= cue.beat_index < len(beat_grid.beat_times)
+        assert cue.time >= 0

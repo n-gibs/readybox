@@ -9,7 +9,7 @@ import scipy.signal
 
 from audio import AudioData
 from beatgrid import BeatGrid, bar_one_indices
-from boundaries import BoundaryCandidate
+from boundaries import BoundaryCandidate, snap_to_bar_one
 
 _HOP_LENGTH = 512
 
@@ -121,6 +121,45 @@ def select_drops(
         else None
     )
     return drop1, drop2
+
+
+def select_breakdown(
+    scored: list[ScoredCandidate],
+    drop1: DropCandidate,
+    drop2: DropCandidate | None,
+    beat_grid: BeatGrid | None,
+) -> DropCandidate:
+    """Select breakdown position between Drop1 and Drop2.
+
+    Picks the candidate with the most negative rms_novelty (biggest energy drop).
+    Re-snaps to bar-1 beat since breakdowns can start mid-phrase.
+    """
+    min_beat = drop1.beat_index + 16  # 4 bars after drop1
+    max_beat = drop2.beat_index if drop2 else int(drop1.beat_index * 1.5)
+
+    window = [s for s in scored if min_beat <= s.beat_index <= max_beat]
+
+    if not window:
+        # Fallback: midpoint between drops
+        mid_beat = (drop1.beat_index + max_beat) // 2
+        if beat_grid is not None:
+            mid_beat = snap_to_bar_one(
+                float(beat_grid.beat_times[mid_beat]), beat_grid
+            )
+        return DropCandidate(time=0.0, beat_index=mid_beat, confidence=0.1)
+
+    # Pick candidate with most negative breakdown_score (biggest energy drop)
+    best = min(window, key=lambda s: s.breakdown_score)
+
+    beat_idx = best.beat_index
+    if beat_grid is not None:
+        beat_idx = snap_to_bar_one(best.time, beat_grid)
+
+    return DropCandidate(
+        time=float(beat_grid.beat_times[beat_idx]) if beat_grid else best.time,
+        beat_index=beat_idx,
+        confidence=abs(best.breakdown_score),
+    )
 
 
 def fallback_candidates(

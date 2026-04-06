@@ -143,6 +143,59 @@ def test_select_drops_no_drop2(beat_grid):
     assert drop2 is None
 
 
+def test_breakdown_between_drops():
+    """Breakdown is selected between Drop1 and Drop2."""
+    from drops import ScoredCandidate, select_breakdown
+    scored = [
+        ScoredCandidate(beat_index=128, time=60.0, detr_confidence=0.9,
+                        drop_score=0.7, breakdown_score=-0.1),
+        ScoredCandidate(beat_index=160, time=75.0, detr_confidence=0.7,
+                        drop_score=0.1, breakdown_score=-0.3),
+        ScoredCandidate(beat_index=192, time=90.0, detr_confidence=0.6,
+                        drop_score=0.05, breakdown_score=-0.8),
+        ScoredCandidate(beat_index=256, time=120.0, detr_confidence=0.85,
+                        drop_score=0.6, breakdown_score=-0.05),
+    ]
+    drop1 = DropCandidate(time=60.0, beat_index=128, confidence=0.7)
+    drop2 = DropCandidate(time=120.0, beat_index=256, confidence=0.6)
+
+    breakdown = select_breakdown(scored, drop1, drop2, beat_grid=None)
+    # Highest breakdown_score (-0.8, most negative rms = biggest energy drop) at beat 192
+    assert breakdown.beat_index == 192
+
+
+def test_breakdown_resnaps_to_bar_one(beat_grid):
+    """Breakdown re-snaps to nearest bar-1 beat."""
+    from drops import ScoredCandidate, select_breakdown
+    # Beat 194 is beat_number 3, nearest bar-1 is beat 192 (beat_number 1)
+    scored = [
+        ScoredCandidate(beat_index=194, time=91.0, detr_confidence=0.6,
+                        drop_score=0.05, breakdown_score=-0.8),
+    ]
+    drop1 = DropCandidate(time=60.0, beat_index=128, confidence=0.7)
+    drop2 = DropCandidate(time=120.0, beat_index=256, confidence=0.6)
+
+    breakdown = select_breakdown(scored, drop1, drop2, beat_grid=beat_grid)
+    assert beat_grid.beat_numbers[breakdown.beat_index] == 1
+
+
+def test_breakdown_no_negative_rms(beat_grid):
+    """If no candidate has negative rms, picks lowest rms_novelty."""
+    from drops import ScoredCandidate, select_breakdown
+    scored = [
+        ScoredCandidate(beat_index=160, time=75.0, detr_confidence=0.7,
+                        drop_score=0.3, breakdown_score=-0.3),
+        ScoredCandidate(beat_index=192, time=90.0, detr_confidence=0.6,
+                        drop_score=0.1, breakdown_score=-0.05),  # lowest energy
+    ]
+    drop1 = DropCandidate(time=60.0, beat_index=128, confidence=0.7)
+    drop2 = DropCandidate(time=120.0, beat_index=256, confidence=0.6)
+
+    breakdown = select_breakdown(scored, drop1, drop2, beat_grid=beat_grid)
+    # -0.3 is most negative, so beat 160 has biggest energy drop
+    assert breakdown.beat_index == 160
+
+
 def test_fallback_candidates_generates_peaks(synthetic_audio, beat_grid):
     """Fallback generates BoundaryCandidates from rms_novelty peaks."""
     features = extract_features(synthetic_audio, beat_grid)

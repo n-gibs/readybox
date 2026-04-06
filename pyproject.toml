@@ -13,6 +13,10 @@ dependencies = [
     "soundfile>=0.12.0",
     "numba==0.62.1",
     "llvmlite==0.45.1",
+    "torch>=2.0",
+    "transformers>=4.30",
+    "matplotlib>=3.8",
+    "madmom>=0.16",
 ]
 
 [dependency-groups]
@@ -26,3 +30,6 @@ pythonpath = ["sidecar", "sidecar/tests"]
 
 [tool.uv]
 package = false
+
+[tool.uv.extra-build-dependencies]
+madmom = ["Cython", "numpy"]

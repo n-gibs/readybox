@@ -113,3 +113,19 @@ def beat_grid() -> BeatGrid:
         len(beat_times) // 4 + 1,
     )[:len(beat_times)]
     return BeatGrid(beat_times=beat_times, bpm=AUTOCUE_BPM, beat_numbers=beat_numbers)
+
+
+from drops import TrackFeatures
+from boundaries import BoundaryCandidate
+
+
+@pytest.fixture
+def boundary_candidates_at_drops(beat_grid) -> list[BoundaryCandidate]:
+    """BoundaryCandidates at the known drop positions (60s, 120s) and breakdown (90s)."""
+    # At 128 BPM, beat_index = time / beat_interval = time * (128/60)
+    # 60s -> beat 128, 90s -> beat 192, 120s -> beat 256
+    return [
+        BoundaryCandidate(beat_index=128, time=60.0, detr_confidence=0.9),
+        BoundaryCandidate(beat_index=192, time=90.0, detr_confidence=0.7),
+        BoundaryCandidate(beat_index=256, time=120.0, detr_confidence=0.85),
+    ]

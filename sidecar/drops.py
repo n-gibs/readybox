@@ -1,5 +1,8 @@
 from __future__ import annotations
+
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import librosa
@@ -7,104 +10,19 @@ import scipy.signal
 
 from audio import AudioData
 from beatgrid import BeatGrid, bar_one_indices
+from boundaries import BoundaryCandidate, get_phrase_boundaries, snap_to_bar_one
 
-# STFT parameters
 _HOP_LENGTH = 512
-
-# Novelty curve feature weights (must sum to 1.0)
-_W_MEL_FLUX = 0.35
-_W_CONTRAST = 0.40
-_W_ONSET = 0.25
-
-
-def _normalize(arr: np.ndarray) -> np.ndarray:
-    max_val = arr.max()
-    if max_val == 0:
-        return arr
-    return arr / max_val
 
 
 @dataclass
-class NoveltyResult:
-    curve: np.ndarray         # combined beat-level novelty score (normalized to [0,1])
-    curve_raw: np.ndarray     # pre-normalization weighted sum (retains signal amplitude)
-    beat_times: np.ndarray    # timestamp for each beat
-    beat_onset: np.ndarray    # per-beat onset strength (reused by breakdown Phase 1)
-    beat_contrast: np.ndarray # per-beat spectral contrast band 0 (reused by breakdown Phase 1)
-
-
-def compute_novelty_curve(audio: AudioData, beat_grid: BeatGrid) -> NoveltyResult:
-    """Compute a beat-synchronous novelty curve using mel-flux, spectral contrast, and onset strength."""
-    beat_frames = librosa.time_to_frames(
-        beat_grid.beat_times, sr=audio.sr, hop_length=_HOP_LENGTH
-    )
-
-    # --- Mel-flux: half-wave rectified L2 diff on mel-spectrogram ---
-    mel = librosa.feature.melspectrogram(
-        y=audio.y, sr=audio.sr, hop_length=_HOP_LENGTH, n_mels=128
-    )
-    mel_db = librosa.power_to_db(mel, ref=np.max)
-    diff = np.diff(mel_db, axis=1, prepend=mel_db[:, :1])
-    diff = np.maximum(diff, 0)  # half-wave rectify per band before norm
-    flux = np.linalg.norm(diff, axis=0)
-    beat_flux = librosa.util.sync(flux[np.newaxis, :], beat_frames, aggregate=np.max)[0]
-
-    # --- Spectral contrast band 0 ---
-    contrast = librosa.feature.spectral_contrast(
-        y=audio.y, sr=audio.sr, hop_length=_HOP_LENGTH
-    )
-    contrast_band0 = contrast[0]  # lowest frequency sub-band
-    beat_contrast = librosa.util.sync(
-        contrast_band0[np.newaxis, :], beat_frames, aggregate=np.mean
-    )[0]
-
-    # --- Onset strength ---
-    onset = librosa.onset.onset_strength(y=audio.y, sr=audio.sr, hop_length=_HOP_LENGTH)
-    beat_onset = librosa.util.sync(onset[np.newaxis, :], beat_frames, aggregate=np.max)[0]
-
-    # --- Combine and normalize ---
-    min_len = min(len(beat_flux), len(beat_contrast), len(beat_onset), len(beat_grid.beat_times))
-    beat_flux = beat_flux[:min_len]
-    beat_contrast = beat_contrast[:min_len]
-    beat_onset = beat_onset[:min_len]
-
-    # Scale by signal RMS so curve_raw retains amplitude information.
-    # This allows _compute_threshold to produce higher thresholds for louder signals.
-    signal_rms = float(np.sqrt(np.mean(audio.y.astype(np.float64) ** 2)))
-
-    curve_raw = signal_rms * (
-        _W_MEL_FLUX * _normalize(beat_flux)
-        + _W_CONTRAST * _normalize(beat_contrast)
-        + _W_ONSET * _normalize(beat_onset)
-    )
-    curve = _normalize(curve_raw)
-
-    beat_times = beat_grid.beat_times[:min_len]
-
-    return NoveltyResult(
-        curve=curve,
-        curve_raw=curve_raw,
-        beat_times=beat_times,
-        beat_onset=beat_onset,
-        beat_contrast=beat_contrast,
-    )
-
-
-# Adaptive threshold k-sigma multipliers per sensitivity level
-_SENSITIVITY_K: dict[str, float] = {
-    "low":    2.5,
-    "medium": 1.8,
-    "high":   1.2,
-}
-
-
-def _compute_threshold(curve: np.ndarray, sensitivity: str) -> float:
-    """Compute adaptive threshold: mean + k * std.
-
-    Pass the pre-normalization raw curve so the threshold scales with signal amplitude.
-    """
-    k = _SENSITIVITY_K[sensitivity]
-    return float(curve.mean() + k * curve.std())
+class TrackFeatures:
+    beat_rms: np.ndarray       # shape (num_beats,)
+    beat_mfcc: np.ndarray      # shape (num_beats, 13)
+    beat_kick: np.ndarray      # shape (num_beats,)
+    rms_novelty: np.ndarray    # shape (num_beats,), normalized [0,1]
+    mfcc_novelty: np.ndarray   # shape (num_beats,), normalized [0,1]
+    kick_novelty: np.ndarray   # shape (num_beats,), normalized [0,1]
 
 
 @dataclass
@@ -118,247 +36,346 @@ class NoDropDetectedError(Exception):
     """Raised when no drop is found above the confidence threshold."""
 
 
-def _find_drop_candidates(
-    curve: np.ndarray,
-    curve_raw: np.ndarray,
-    beat_times: np.ndarray,
+@dataclass
+class ScoredCandidate:
+    beat_index: int
+    time: float
+    detr_confidence: float
+    drop_score: float
+    breakdown_score: float
+
+
+def score_candidates(
+    candidates: list[BoundaryCandidate],
+    features: TrackFeatures,
+) -> list[ScoredCandidate]:
+    """Score each boundary candidate for drop and breakdown likelihood."""
+    scored = []
+    for c in candidates:
+        i = c.beat_index
+        if i >= len(features.rms_novelty):
+            continue
+
+        drop_score = (
+            features.rms_novelty[i]
+            * (1.0 - features.mfcc_novelty[i])
+            * features.kick_novelty[i]
+        )
+        breakdown_score = features.rms_novelty[i] - 1.0
+
+        scored.append(ScoredCandidate(
+            beat_index=c.beat_index,
+            time=c.time,
+            detr_confidence=c.detr_confidence,
+            drop_score=float(drop_score),
+            breakdown_score=float(breakdown_score),
+        ))
+    return scored
+
+
+def select_drops(
+    scored: list[ScoredCandidate],
     beat_grid: BeatGrid,
-    threshold: float,
-    search_start: float,
-    search_end: float,
-) -> list[DropCandidate]:
-    """Find drop candidates restricted to bar-1 beats within a time window.
+    duration: float,
+) -> tuple[DropCandidate, DropCandidate | None]:
+    """Select Drop1 and Drop2 from scored candidates.
 
-    Peak detection runs on curve_raw (retains signal amplitude, matches threshold scale).
-    Confidence is computed from the normalized curve.
+    Drop1: highest drop_score in [bar 16, 65% of track].
+    Drop2: highest drop_score in [Drop1 + 32 bars, 90% of track].
     """
-    from scipy.signal import find_peaks
+    total_beats = len(beat_grid.beat_times)
+    min_beat = 64  # bar 16 = 64 beats
+    max_beat_d1 = int(total_beats * 0.65)
+    max_beat_d2 = int(total_beats * 0.90)
+    min_gap_beats = 128  # 32 bars = 128 beats
 
-    bar_ones = bar_one_indices(beat_grid)
-
-    # Filter bar-1 indices to those within the search window and curve bounds
-    min_len = min(len(curve), len(curve_raw))
-    valid = bar_ones[
-        (bar_ones < min_len)
-        & (beat_grid.beat_times[bar_ones] >= search_start)
-        & (beat_grid.beat_times[bar_ones] <= search_end)
+    # Drop 1: highest drop_score in window, must be > 0
+    d1_candidates = [
+        s for s in scored
+        if min_beat <= s.beat_index <= max_beat_d1 and s.drop_score > 0
     ]
+    if not d1_candidates:
+        raise NoDropDetectedError(
+            "No drop candidate with positive drop_score in search window."
+        )
+    d1 = max(d1_candidates, key=lambda s: s.drop_score)
+
+    # Drop 2: highest drop_score after Drop1 + 32 bars
+    d2_candidates = [
+        s for s in scored
+        if s.beat_index >= d1.beat_index + min_gap_beats
+        and s.beat_index <= max_beat_d2
+        and s.drop_score > 0
+    ]
+    d2_scored = max(d2_candidates, key=lambda s: s.drop_score) if d2_candidates else None
+
+    drop1 = DropCandidate(
+        time=d1.time, beat_index=d1.beat_index, confidence=d1.drop_score
+    )
+    drop2 = (
+        DropCandidate(
+            time=d2_scored.time,
+            beat_index=d2_scored.beat_index,
+            confidence=d2_scored.drop_score,
+        )
+        if d2_scored
+        else None
+    )
+    return drop1, drop2
+
+
+def select_breakdown(
+    scored: list[ScoredCandidate],
+    drop1: DropCandidate,
+    drop2: DropCandidate | None,
+    beat_grid: BeatGrid | None,
+) -> DropCandidate:
+    """Select breakdown position between Drop1 and Drop2.
+
+    Picks the candidate with the most negative rms_novelty (biggest energy drop).
+    Re-snaps to bar-1 beat since breakdowns can start mid-phrase.
+    """
+    min_beat = drop1.beat_index + 16  # 4 bars after drop1
+    if drop2:
+        max_beat = drop2.beat_index
+    elif beat_grid is not None:
+        max_beat = int(len(beat_grid.beat_times) * 0.90)
+    else:
+        max_beat = int(drop1.beat_index * 1.5)
+
+    # Clamp to valid range
+    if beat_grid is not None:
+        max_beat = min(max_beat, len(beat_grid.beat_times) - 1)
+
+    window = [s for s in scored if min_beat <= s.beat_index <= max_beat]
+
+    if not window:
+        # Fallback: midpoint between drops
+        mid_beat = min((drop1.beat_index + max_beat) // 2,
+                       len(beat_grid.beat_times) - 1 if beat_grid else max_beat)
+        if beat_grid is not None:
+            mid_beat = snap_to_bar_one(
+                float(beat_grid.beat_times[mid_beat]), beat_grid
+            )
+            return DropCandidate(
+                time=float(beat_grid.beat_times[mid_beat]),
+                beat_index=mid_beat,
+                confidence=0.1,
+            )
+        return DropCandidate(time=0.0, beat_index=mid_beat, confidence=0.1)
+
+    # Pick candidate with most negative breakdown_score (biggest energy drop)
+    best = min(window, key=lambda s: s.breakdown_score)
+
+    beat_idx = best.beat_index
+    if beat_grid is not None:
+        beat_idx = snap_to_bar_one(best.time, beat_grid)
+
+    return DropCandidate(
+        time=float(beat_grid.beat_times[beat_idx]) if beat_grid else best.time,
+        beat_index=beat_idx,
+        confidence=abs(best.breakdown_score),
+    )
+
+
+def fallback_candidates(
+    features: TrackFeatures,
+    beat_grid: BeatGrid,
+) -> list[BoundaryCandidate]:
+    """Generate boundary candidates from rms_novelty peaks at bar-1 beats.
+
+    Used when CUE-DETR returns fewer than 2 candidates. No global height
+    threshold — all local maxima are returned and Stage 3 scoring handles
+    ranking (avoids second-half suppression per Argüello 2024).
+    """
+    bar_ones = bar_one_indices(beat_grid)
+    valid = bar_ones[bar_ones < len(features.rms_novelty)]
 
     if len(valid) == 0:
         return []
 
-    bar_one_values = curve_raw[valid]
+    values = features.rms_novelty[valid]
+    peaks, _ = scipy.signal.find_peaks(values, distance=8)
 
-    # Pad with sentinel zeros so find_peaks can detect edge bar-1 beats
-    padded = np.concatenate([[0], bar_one_values, [0]])
-
-    peaks, _ = find_peaks(
-        padded,
-        height=threshold,
-        distance=8,
-        prominence=0.15,
-    )
-
-    # Shift indices back to account for the leading sentinel
-    peaks = peaks - 1
-    # Filter out any invalid indices (shouldn't happen with valid data)
-    valid_peaks = peaks[(peaks >= 0) & (peaks < len(valid))]
-
-    candidates = [
-        DropCandidate(
-            time=float(beat_times[valid[p]]),
+    return [
+        BoundaryCandidate(
             beat_index=int(valid[p]),
-            confidence=float(curve[valid[p]] / curve.max()) if curve.max() > 0 else 0.0,
+            time=float(beat_grid.beat_times[valid[p]]),
+            detr_confidence=0.0,
         )
-        for p in valid_peaks
+        for p in peaks
     ]
-    return sorted(candidates, key=lambda c: c.confidence, reverse=True)
-
-
-def _bars_to_seconds(bars: int, bpm: float) -> float:
-    return bars * 4 * 60.0 / bpm
 
 
 def detect_drops(
     audio: AudioData,
     beat_grid: BeatGrid,
     sensitivity: str = "medium",
-) -> tuple[DropCandidate, DropCandidate | None, NoveltyResult]:
-    """Detect the first and second drops in an EDM track."""
-    novelty = compute_novelty_curve(audio, beat_grid)
+) -> tuple[DropCandidate, DropCandidate | None, TrackFeatures]:
+    """Detect Drop1 and Drop2 in an EDM track.
 
-    # Compute threshold from bar-1 beats in the drop1 search window only,
-    # so it adapts to candidate values rather than the global signal distribution.
-    bar_ones = bar_one_indices(beat_grid)
-    search_end1 = audio.duration * 0.55
-    window_bar_ones = bar_ones[
-        (bar_ones < len(novelty.curve_raw))
-        & (beat_grid.beat_times[bar_ones] >= 15.0)
-        & (beat_grid.beat_times[bar_ones] <= search_end1)
-    ]
-    window_values = novelty.curve_raw[window_bar_ones] if len(window_bar_ones) > 0 else novelty.curve_raw
-    threshold = _compute_threshold(window_values, sensitivity)
+    Stage 1: CUE-DETR phrase boundaries (or fallback if < 2 candidates).
+    Stage 2: Beat-synchronous feature extraction.
+    Stage 3: Score and select drops.
+    """
+    # Stage 2: features (computed first — needed for both main and fallback paths)
+    features = extract_features(audio, beat_grid)
 
-    drop1_search_start = _bars_to_seconds(16, beat_grid.bpm)
-    drop1_candidates = _find_drop_candidates(
-        novelty.curve, novelty.curve_raw, novelty.beat_times, beat_grid,
-        threshold=threshold,
-        search_start=drop1_search_start,
-        search_end=audio.duration * 0.65,
-    )
-    if not drop1_candidates:
-        raise NoDropDetectedError(
-            f"No drop detected above adaptive threshold ({threshold:.3f}). "
-            "Try higher sensitivity."
+    # Stage 1: phrase boundaries
+    candidates = get_phrase_boundaries(audio.path, beat_grid, sensitivity)
+
+    # Fallback if CUE-DETR returns too few candidates
+    if len(candidates) < 2:
+        print(
+            f"[drops] CUE-DETR returned {len(candidates)} candidates, "
+            "using fallback peak picking.",
+            file=sys.stderr,
         )
-    drop1 = drop1_candidates[0]
+        fb = fallback_candidates(features, beat_grid)
+        # Merge: keep DETR candidates + add fallback (dedup by beat_index)
+        seen = {c.beat_index for c in candidates}
+        for c in fb:
+            if c.beat_index not in seen:
+                candidates.append(c)
+                seen.add(c.beat_index)
 
-    min_gap = _bars_to_seconds(32, beat_grid.bpm)
-    drop2_candidates = _find_drop_candidates(
-        novelty.curve, novelty.curve_raw, novelty.beat_times, beat_grid,
-        threshold=threshold,
-        search_start=drop1.time + min_gap,
-        search_end=audio.duration * 0.90,
-    )
-    drop2 = drop2_candidates[0] if drop2_candidates else None
+    # Stage 3: score and select
+    scored = score_candidates(candidates, features)
+    drop1, drop2 = select_drops(scored, beat_grid, audio.duration)
 
-    return drop1, drop2, novelty
-
-
-# Breakdown detection constants
-_ONSET_DENSITY_WINDOW = 4       # beats per window for density calculation
-_ONSET_DENSITY_THRESHOLD = 0.5  # fraction of beats with onsets below this = breakdown
-_VOCAL_ONSET_RISE_RATIO = 1.3   # harm energy must rise above this * region mean
-_VOCAL_LOW_HZ = 300
-_VOCAL_HIGH_HZ = 3000
-
-
-def _snap_to_bar_start(beat_idx: int, beat_grid: BeatGrid) -> int:
-    """Return the bar-1 beat index for the bar containing beat_idx."""
-    bar_ones = bar_one_indices(beat_grid)
-    preceding = bar_ones[bar_ones <= beat_idx]
-    return int(preceding[-1]) if len(preceding) > 0 else beat_idx
+    return drop1, drop2, features
 
 
 def detect_breakdown(
     audio: AudioData,
     beat_grid: BeatGrid,
-    novelty: NoveltyResult,
+    features: TrackFeatures,
     drop1: DropCandidate,
     drop2: DropCandidate | None,
 ) -> DropCandidate:
-    """Detect the breakdown (vocal onset) between Drop 1 and Drop 2.
+    """Detect the breakdown position between Drop1 and Drop2.
 
-    Phase 1: Locate breakdown region via onset density dropout.
-    Phase 2: Find vocal onset within that region using HPSS + bandpass.
+    Uses all bar-1 beats in the search window as candidates,
+    scored by breakdown_score (negative rms_novelty = energy drop).
+    Re-snaps to bar-1 (not 4-bar) since breakdowns can start mid-phrase.
     """
-    search_end_time = drop2.time if drop2 else audio.duration * 0.90
-    search_start_time = drop1.time + _bars_to_seconds(4, beat_grid.bpm)
+    # Generate candidates from all bar-1 beats between drops
+    bar_ones = bar_one_indices(beat_grid)
+    min_beat = drop1.beat_index + 16  # 4 bars after drop1
+    max_beat = drop2.beat_index if drop2 else int(len(beat_grid.beat_times) * 0.90)
+    max_beat = min(max_beat, len(beat_grid.beat_times) - 1)
 
-    # --- Phase 1: onset density dropout ---
-    onset_thresh = novelty.beat_onset.mean()
-    onset_active = (novelty.beat_onset > onset_thresh).astype(float)
-
-    kernel = np.ones(_ONSET_DENSITY_WINDOW) / _ONSET_DENSITY_WINDOW
-    onset_density = np.convolve(onset_active, kernel, mode="same")
-
-    # Find first beat in search window where density drops
-    min_len = len(onset_density)
-    bt = beat_grid.beat_times[:min_len]
-    search_mask = (bt >= search_start_time) & (bt <= search_end_time)
-
-    low_density = (onset_density < _ONSET_DENSITY_THRESHOLD) & search_mask
-    if not low_density.any():
-        # Fallback: midpoint between drops
-        mid_time = (drop1.time + search_end_time) / 2.0
-        mid_idx = int(np.argmin(np.abs(beat_grid.beat_times - mid_time)))
-        bar1_idx = _snap_to_bar_start(mid_idx, beat_grid)
-        return DropCandidate(
-            time=float(beat_grid.beat_times[bar1_idx]),
-            beat_index=bar1_idx,
-            confidence=0.1,
+    breakdown_candidates = [
+        BoundaryCandidate(
+            beat_index=int(bi),
+            time=float(beat_grid.beat_times[bi]),
+            detr_confidence=0.0,
         )
+        for bi in bar_ones
+        if min_beat <= bi < max_beat and bi < len(features.rms_novelty)
+    ]
 
-    breakdown_start_beat = int(np.argmax(low_density))
-    breakdown_start_time = float(beat_grid.beat_times[breakdown_start_beat])
+    scored = score_candidates(breakdown_candidates, features)
+    return select_breakdown(scored, drop1, drop2, beat_grid)
 
-    # Find end of breakdown region (density recovers or search window ends)
-    remaining = onset_density[breakdown_start_beat:]
-    high_again = remaining >= _ONSET_DENSITY_THRESHOLD
-    if high_again.any():
-        breakdown_end_beat = breakdown_start_beat + int(np.argmax(high_again))
-    else:
-        breakdown_end_beat = min(
-            int(np.argmin(np.abs(beat_grid.beat_times - search_end_time))),
-            min_len - 1,
-        )
-    breakdown_end_time = float(beat_grid.beat_times[min(breakdown_end_beat, len(beat_grid.beat_times) - 1)])
 
-    # --- Phase 2: HPSS on breakdown segment for vocal onset ---
-    breakdown_start_sample = librosa.time_to_samples(breakdown_start_time, sr=audio.sr)
-    breakdown_end_sample = librosa.time_to_samples(breakdown_end_time, sr=audio.sr)
+def _normalize_01(arr: np.ndarray) -> np.ndarray:
+    """Min-max normalize to [0, 1]. Returns zeros if constant."""
+    mn, mx = arr.min(), arr.max()
+    if mx - mn < 1e-10:
+        return np.zeros_like(arr)
+    return (arr - mn) / (mx - mn)
 
-    # Clamp to audio bounds
-    breakdown_start_sample = max(0, int(breakdown_start_sample))
-    breakdown_end_sample = min(len(audio.y), int(breakdown_end_sample))
 
-    y_segment = audio.y[breakdown_start_sample:breakdown_end_sample]
+def _extract_rms_beats(audio: AudioData, beat_frames: np.ndarray) -> np.ndarray:
+    """Extract RMS energy aggregated to beat level."""
+    rms = librosa.feature.rms(y=audio.y, hop_length=_HOP_LENGTH)[0]
+    beat_rms = librosa.util.sync(rms[np.newaxis, :], beat_frames, aggregate=np.mean)[0]
+    return beat_rms
 
-    if len(y_segment) < _HOP_LENGTH * 2:
-        # Segment too short for meaningful HPSS — use breakdown start
-        bar1_idx = _snap_to_bar_start(breakdown_start_beat, beat_grid)
-        return DropCandidate(
-            time=float(beat_grid.beat_times[bar1_idx]),
-            beat_index=bar1_idx,
-            confidence=0.3,
-        )
 
-    y_harm, _ = librosa.effects.hpss(y_segment)
-    sos = scipy.signal.butter(
-        4, [_VOCAL_LOW_HZ, _VOCAL_HIGH_HZ], btype="bandpass", fs=audio.sr, output="sos"
+def _extract_mfcc_beats(audio: AudioData, beat_frames: np.ndarray) -> np.ndarray:
+    """Extract MFCCs (13 coefficients) aggregated to beat level."""
+    mfcc = librosa.feature.mfcc(y=audio.y, sr=audio.sr, n_mfcc=13, hop_length=_HOP_LENGTH)
+    # sync each coefficient independently: shape (13, n_beats)
+    beat_mfcc = librosa.util.sync(mfcc, beat_frames, aggregate=np.mean)
+    return beat_mfcc.T  # -> (n_beats, 13)
+
+
+def _extract_kick_beats(
+    audio_path: Path, beat_times: np.ndarray
+) -> np.ndarray:
+    """Extract kick drum activations aggregated to beat level using madmom.
+
+    Returns array of shape (num_beats,) with max kick activation per beat window.
+    """
+    try:
+        import madmom
+        proc = madmom.features.drums.RNNDrumProcessor()
+        activations = proc(str(audio_path))  # shape (N, 3): kick, snare, hihat
+        kick_acts = activations[:, 0]
+        kick_times = np.arange(len(kick_acts)) / 100.0  # madmom outputs at 100 fps
+    except Exception as e:
+        print(f"[drops] madmom kick extraction failed: {e}", file=sys.stderr)
+        return np.zeros(len(beat_times))
+
+    # Aggregate kick activations to beat windows (max in each window)
+    end_times = np.append(beat_times[1:], beat_times[-1] + 0.5)
+    start_indices = np.searchsorted(kick_times, beat_times, side='left')
+    end_indices = np.searchsorted(kick_times, end_times, side='left')
+
+    beat_kick = np.zeros(len(beat_times))
+    for i in range(len(beat_times)):
+        if start_indices[i] < end_indices[i]:
+            beat_kick[i] = kick_acts[start_indices[i]:end_indices[i]].max()
+
+    return beat_kick
+
+
+def _compute_novelty(
+    beat_rms: np.ndarray,
+    beat_mfcc: np.ndarray,
+    beat_kick: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute first-order difference novelty, normalized to [0, 1].
+
+    Returns (rms_novelty, mfcc_novelty, kick_novelty), each shape (num_beats,).
+    """
+    # First-order difference
+    rms_diff = np.diff(beat_rms, prepend=beat_rms[0])
+    kick_diff = np.diff(beat_kick, prepend=beat_kick[0])
+
+    # MFCC: L2 distance between consecutive beat vectors
+    mfcc_shifted = np.roll(beat_mfcc, 1, axis=0)
+    mfcc_shifted[0] = beat_mfcc[0]
+    mfcc_diff = np.linalg.norm(beat_mfcc - mfcc_shifted, axis=1)
+
+    return _normalize_01(rms_diff), _normalize_01(mfcc_diff), _normalize_01(kick_diff)
+
+
+def extract_features(audio: AudioData, beat_grid: BeatGrid) -> TrackFeatures:
+    """Compute all beat-synchronous features and novelty arrays for a track."""
+    beat_frames = librosa.time_to_frames(
+        beat_grid.beat_times, sr=audio.sr, hop_length=_HOP_LENGTH
     )
-    y_harm_filtered = scipy.signal.sosfilt(sos, y_harm)
-    harm_rms = librosa.feature.rms(y=y_harm_filtered, hop_length=_HOP_LENGTH)[0]
 
-    # Map to beat indices within breakdown window
-    breakdown_beats = np.arange(breakdown_start_beat, min(breakdown_end_beat + 1, len(beat_grid.beat_times)))
-    segment_beat_times = beat_grid.beat_times[breakdown_beats] - breakdown_start_time
-    segment_beat_frames = librosa.time_to_frames(
-        segment_beat_times, sr=audio.sr, hop_length=_HOP_LENGTH
-    )
+    beat_rms = _extract_rms_beats(audio, beat_frames)
+    beat_mfcc = _extract_mfcc_beats(audio, beat_frames)
+    beat_kick = _extract_kick_beats(audio.path, beat_grid.beat_times)
 
-    if len(segment_beat_frames) < 2 or len(harm_rms) < 2:
-        bar1_idx = _snap_to_bar_start(breakdown_start_beat, beat_grid)
-        return DropCandidate(
-            time=float(beat_grid.beat_times[bar1_idx]),
-            beat_index=bar1_idx,
-            confidence=0.3,
-        )
+    # Trim to common length (sync may produce slightly different lengths)
+    n = len(beat_grid.beat_times)
+    beat_rms = beat_rms[:n] if len(beat_rms) >= n else np.pad(beat_rms, (0, n - len(beat_rms)))
+    beat_mfcc = beat_mfcc[:n] if len(beat_mfcc) >= n else np.pad(beat_mfcc, ((0, n - len(beat_mfcc)), (0, 0)))
+    beat_kick = beat_kick[:n]  # already sized to beat_times
 
-    beat_harm = librosa.util.sync(harm_rms[np.newaxis, :], segment_beat_frames)[0]
+    rms_novelty, mfcc_novelty, kick_novelty = _compute_novelty(beat_rms, beat_mfcc, beat_kick)
 
-    # Find first beat where harmonic energy rises above threshold
-    region_mean = beat_harm.mean()
-    rise_threshold = region_mean * _VOCAL_ONSET_RISE_RATIO
-
-    vocal_onset_mask = beat_harm > rise_threshold
-    if vocal_onset_mask.any():
-        local_idx = int(np.argmax(vocal_onset_mask))
-        if local_idx < len(breakdown_beats):
-            vocal_beat_idx = int(breakdown_beats[local_idx])
-        else:
-            vocal_beat_idx = breakdown_start_beat
-        confidence = float(beat_harm[local_idx] / beat_harm.max()) if beat_harm.max() > 0 else 0.5
-    else:
-        # No clear vocal onset — use breakdown start
-        vocal_beat_idx = breakdown_start_beat
-        confidence = 0.2
-
-    # Snap backward to bar-1
-    bar1_idx = _snap_to_bar_start(vocal_beat_idx, beat_grid)
-
-    return DropCandidate(
-        time=float(beat_grid.beat_times[bar1_idx]),
-        beat_index=bar1_idx,
-        confidence=confidence,
+    return TrackFeatures(
+        beat_rms=beat_rms,
+        beat_mfcc=beat_mfcc,
+        beat_kick=beat_kick,
+        rms_novelty=rms_novelty,
+        mfcc_novelty=mfcc_novelty,
+        kick_novelty=kick_novelty,
     )

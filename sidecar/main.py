@@ -59,6 +59,9 @@ def handle(cmd: dict) -> dict:
     elif action == 'autocue_save':
         return _autocue_save(cmd['path'], cmd['cue_points'])
 
+    elif action == 'model_status':
+        return _model_status()
+
     else:
         return {'ok': False, 'error': f'Unknown command: {action}'}
 
@@ -235,16 +238,56 @@ def _autocue_save(path: str, cue_points_raw: list) -> dict:
         return {'ok': False, 'error': str(e)}
 
 
+def _model_status() -> dict:
+    """Check if the CUE-DETR model is already downloaded."""
+    from boundaries import is_model_cached
+    return {'ok': True, 'cached': is_model_cached()}
+
+
+def _model_download_streaming():
+    """Download CUE-DETR model, streaming progress as JSON lines."""
+    from boundaries import is_model_cached, download_model
+
+    if is_model_cached():
+        print(json.dumps({'ok': True, 'status': 'complete', 'progress': 1.0}), flush=True)
+        return
+
+    last_pct = [0]
+
+    def on_progress(downloaded, total):
+        pct = int(100 * downloaded / total) if total > 0 else 0
+        if pct > last_pct[0]:
+            last_pct[0] = pct
+            print(json.dumps({
+                'ok': True,
+                'status': 'downloading',
+                'progress': round(downloaded / total, 3) if total > 0 else 0,
+                'downloaded': downloaded,
+                'total': total,
+            }), flush=True)
+
+    try:
+        download_model(progress_callback=on_progress)
+        print(json.dumps({'ok': True, 'status': 'complete', 'progress': 1.0}), flush=True)
+    except Exception as e:
+        print(json.dumps({'ok': False, 'error': str(e)}), flush=True)
+
+
 def main():
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            result = handle(json.loads(line))
+            cmd = json.loads(line)
+            if cmd.get('cmd') == 'model_download':
+                _model_download_streaming()
+            else:
+                result = handle(cmd)
+                print(json.dumps(result), flush=True)
         except Exception as e:
             result = {'ok': False, 'error': str(e)}
-        print(json.dumps(result), flush=True)
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == '__main__':

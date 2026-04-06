@@ -91,6 +91,45 @@ def _get_device() -> torch.device:
     return torch.device("cpu")
 
 
+def is_model_cached() -> bool:
+    """Check if the CUE-DETR model is already downloaded in the HF cache."""
+    from huggingface_hub import try_to_load_from_cache
+    result = try_to_load_from_cache(_MODEL_ID, "config.json")
+    return isinstance(result, str)
+
+
+def download_model(progress_callback=None) -> None:
+    """Download the CUE-DETR model to the HF cache with progress reporting.
+
+    progress_callback(downloaded_bytes, total_bytes) is called during download.
+    """
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.utils import tqdm as hf_tqdm
+
+    if is_model_cached():
+        if progress_callback:
+            progress_callback(1, 1)
+        return
+
+    snapshot_download(
+        _MODEL_ID,
+        tqdm_class=_make_progress_tqdm(progress_callback) if progress_callback else None,
+    )
+
+
+def _make_progress_tqdm(callback):
+    """Create a tqdm-compatible class that forwards progress to a callback."""
+    from tqdm import tqdm as _tqdm
+
+    class _ProgressTqdm(_tqdm):
+        def update(self, n=1):
+            super().update(n)
+            if callback and self.total:
+                callback(self.n, self.total)
+
+    return _ProgressTqdm
+
+
 def _load_model() -> tuple[DetrForObjectDetection, DetrImageProcessor]:
     global _model, _processor
     if _model is None:

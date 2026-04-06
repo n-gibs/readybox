@@ -166,6 +166,12 @@ def _run_detr_inference(
 
     Returns list of (timestamp_seconds, confidence) tuples.
     """
+    if sensitivity not in _SENSITIVITY_HEIGHT:
+        raise ValueError(
+            f"Invalid sensitivity '{sensitivity}', must be one of: "
+            f"{', '.join(_SENSITIVITY_HEIGHT)}"
+        )
+
     model, processor = _load_model()
     device = next(model.parameters()).device
     height = _SENSITIVITY_HEIGHT[sensitivity]
@@ -173,10 +179,10 @@ def _run_detr_inference(
     h, w = spectrogram_image.shape[:2]
     stride = int(_W_WIN * (1 - _OVERLAP))
 
-    # Pad spectrogram on left and right
+    # Pad spectrogram horizontally only (time axis)
     padded = np.pad(
         spectrogram_image,
-        ((_PADDING, _PADDING), (_PADDING, _PADDING), (0, 0)),
+        ((0, 0), (_PADDING, _PADDING), (0, 0)),
         mode="edge",
     )
     padded_w = padded.shape[1]

@@ -244,14 +244,23 @@ def _model_status() -> dict:
     return {'ok': True, 'cached': is_model_cached()}
 
 
+_download_in_progress = False
+
+
 def _model_download_streaming():
     """Download CUE-DETR model, streaming progress as JSON lines."""
+    global _download_in_progress
     from boundaries import is_model_cached, download_model
+
+    if _download_in_progress:
+        print(json.dumps({'ok': False, 'error': 'Download already in progress'}), flush=True)
+        return
 
     if is_model_cached():
         print(json.dumps({'ok': True, 'status': 'complete', 'progress': 1.0}), flush=True)
         return
 
+    _download_in_progress = True
     last_pct = [0]
 
     def on_progress(downloaded, total):
@@ -271,6 +280,8 @@ def _model_download_streaming():
         print(json.dumps({'ok': True, 'status': 'complete', 'progress': 1.0}), flush=True)
     except Exception as e:
         print(json.dumps({'ok': False, 'error': str(e)}), flush=True)
+    finally:
+        _download_in_progress = False
 
 
 def main():

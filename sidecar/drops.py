@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def score_candidates(
             * (1.0 - features.mfcc_novelty[i])
             * features.kick_novelty[i]
         )
-        breakdown_score = -features.rms_novelty[i]
+        breakdown_score = features.rms_novelty[i] - 1.0
 
         scored.append(ScoredCandidate(
             beat_index=c.beat_index,
@@ -135,16 +136,31 @@ def select_breakdown(
     Re-snaps to bar-1 beat since breakdowns can start mid-phrase.
     """
     min_beat = drop1.beat_index + 16  # 4 bars after drop1
-    max_beat = drop2.beat_index if drop2 else int(drop1.beat_index * 1.5)
+    if drop2:
+        max_beat = drop2.beat_index
+    elif beat_grid is not None:
+        max_beat = int(len(beat_grid.beat_times) * 0.90)
+    else:
+        max_beat = int(drop1.beat_index * 1.5)
+
+    # Clamp to valid range
+    if beat_grid is not None:
+        max_beat = min(max_beat, len(beat_grid.beat_times) - 1)
 
     window = [s for s in scored if min_beat <= s.beat_index <= max_beat]
 
     if not window:
         # Fallback: midpoint between drops
-        mid_beat = (drop1.beat_index + max_beat) // 2
+        mid_beat = min((drop1.beat_index + max_beat) // 2,
+                       len(beat_grid.beat_times) - 1 if beat_grid else max_beat)
         if beat_grid is not None:
             mid_beat = snap_to_bar_one(
                 float(beat_grid.beat_times[mid_beat]), beat_grid
+            )
+            return DropCandidate(
+                time=float(beat_grid.beat_times[mid_beat]),
+                beat_index=mid_beat,
+                confidence=0.1,
             )
         return DropCandidate(time=0.0, beat_index=mid_beat, confidence=0.1)
 
@@ -189,9 +205,6 @@ def fallback_candidates(
         )
         for p in peaks
     ]
-
-
-import sys
 
 
 def detect_drops(
@@ -250,6 +263,7 @@ def detect_breakdown(
     bar_ones = bar_one_indices(beat_grid)
     min_beat = drop1.beat_index + 16  # 4 bars after drop1
     max_beat = drop2.beat_index if drop2 else int(len(beat_grid.beat_times) * 0.90)
+    max_beat = min(max_beat, len(beat_grid.beat_times) - 1)
 
     breakdown_candidates = [
         BoundaryCandidate(
@@ -306,13 +320,14 @@ def _extract_kick_beats(
         return np.zeros(len(beat_times))
 
     # Aggregate kick activations to beat windows (max in each window)
+    end_times = np.append(beat_times[1:], beat_times[-1] + 0.5)
+    start_indices = np.searchsorted(kick_times, beat_times, side='left')
+    end_indices = np.searchsorted(kick_times, end_times, side='left')
+
     beat_kick = np.zeros(len(beat_times))
     for i in range(len(beat_times)):
-        t_start = beat_times[i]
-        t_end = beat_times[i + 1] if i + 1 < len(beat_times) else t_start + 0.5
-        mask = (kick_times >= t_start) & (kick_times < t_end)
-        if mask.any():
-            beat_kick[i] = kick_acts[mask].max()
+        if start_indices[i] < end_indices[i]:
+            beat_kick[i] = kick_acts[start_indices[i]:end_indices[i]].max()
 
     return beat_kick
 
